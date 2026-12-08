@@ -8,9 +8,125 @@ It is written purely against the exported front-end API of `Dojuboga`
 module Terminal
 
 using ..Dojuboga
-import REPL
+import REPL, TOML
 
 export play_terminal
+
+# --- key bindings ------------------------------------------------------------------
+#
+# A key is a `Char` ('q', 'Q', ' ', '?') or one of the special-key symbols below.
+# Ctrl-C and Ctrl-D always quit and cannot be rebound.
+
+const SPECIAL_KEYS = (:up, :down, :left, :right, :tab, :backtab,
+                      :enter, :esc, :backspace, :delete)
+
+"Default bindings: action => keys. Every action the terminal game knows is listed."
+const DEFAULT_KEYS = Dict{Symbol,Vector{Any}}(
+    :up        => [:up, 'k'],         :down    => [:down, 'j'],
+    :left      => [:left, 'h'],       :right   => [:right, 'l'],
+    :next      => [:tab, 'n'],        :prev    => [:backtab, 'p'],
+    :turn      => ['r'],              :turn_back => ['R'],
+    :act       => [:enter, ' '],      :remove  => ['x', :backspace, :delete],
+    :drop      => [:esc],             :hint    => ['?'],
+    :clear     => ['c'],              :reveal  => ['S'],
+    :new       => ['N'],
+    :easy      => ['1'], :medium => ['2'], :hard => ['3'], :expert => ['4'],
+    :quit      => ['q'])
+
+const KEY_NAMES = Dict{Any,String}(
+    :up => "↑", :down => "↓", :left => "←", :right => "→", :tab => "Tab",
+    :backtab => "Shift-Tab", :enter => "Enter", :esc => "Esc",
+    :backspace => "Backspace", :delete => "Delete", ' ' => "Space")
+
+const NAMED_KEYS = Dict{String,Any}(
+    "up" => :up, "down" => :down, "left" => :left, "right" => :right,
+    "tab" => :tab, "shift-tab" => :backtab, "backtab" => :backtab,
+    "enter" => :enter, "return" => :enter, "esc" => :esc, "escape" => :esc,
+    "backspace" => :backspace, "delete" => :delete, "del" => :delete,
+    "space" => ' ')
+
+keyname(k) = get(KEY_NAMES, k, string(k))
+
+"Normalise one key spec (Char, Symbol or String) to what `readkey` returns."
+function parsekey(k)
+    if k isa AbstractString
+        length(k) == 1 && return parsekey(only(k))
+        haskey(NAMED_KEYS, lowercase(k)) && return NAMED_KEYS[lowercase(k)]
+        throw(ArgumentError("unknown key \"$k\"; use a single character or one of: " *
+                            join(sort!(collect(keys(NAMED_KEYS))), ", ")))
+    elseif k isa Char
+        k in ('\x03', '\x04') && throw(ArgumentError("Ctrl-C and Ctrl-D always quit and cannot be rebound"))
+        k in ('\r', '\n') && return :enter
+        k == '\t' && return :tab
+        k == '\e' && return :esc
+        k in ('\x7f', '\b') && return :backspace
+        return k
+    elseif k isa Symbol && k in SPECIAL_KEYS
+        return k
+    end
+    throw(ArgumentError("unknown key $(repr(k)); special keys are " * join(SPECIAL_KEYS, ", ")))
+end
+
+"""
+    Keymap
+
+Key bindings for the terminal game: `bindings` maps action => keys (in display
+order) and `lookup` maps key => action. Build one with [`keymap`](@ref).
+"""
+struct Keymap
+    bindings::Dict{Symbol,Vector{Any}}
+    lookup::Dict{Any,Symbol}
+end
+
+"""
+    keymap(overrides = Dict()) -> Keymap
+
+The default bindings with `overrides` applied. Each override is
+`action => key` or `action => [keys...]` and replaces all of that action's
+keys; an empty list unbinds the action. Keys are characters (`'Q'`, `"Q"`)
+or names (`"up"`, `"tab"`, `"shift-tab"`, `"enter"`, `"esc"`, `"space"`, …).
+Throws `ArgumentError` for an unknown action or key, or a key bound twice.
+
+    keymap(:quit => 'Q')                 # quit with Shift-Q only
+    keymap(Dict("hint" => ["?", "H"]))   # string keys work too (as from TOML)
+"""
+keymap(overrides::Pair...) = keymap(Dict(overrides))
+function keymap(overrides::AbstractDict = Dict())
+    b = Dict(a => copy(ks) for (a, ks) in DEFAULT_KEYS)
+    for (a, ks) in overrides
+        act = Symbol(a)
+        haskey(b, act) || throw(ArgumentError("unknown action \"$a\"; actions are " *
+                                              join(sort!(collect(keys(DEFAULT_KEYS))), ", ")))
+        b[act] = unique!(Any[parsekey(k) for k in (ks isa AbstractVector ? ks : [ks])])
+    end
+    lookup = Dict{Any,Symbol}()
+    for act in sort!(collect(keys(b))), k in b[act]
+        other = get(lookup, k, nothing)
+        other === nothing ||
+            throw(ArgumentError("key $(keyname(k)) is bound to both \"$other\" and \"$act\""))
+        lookup[k] = act
+    end
+    Keymap(b, lookup)
+end
+
+"""
+    keys_file() -> String
+
+Where the terminal game looks for key overrides: `\$DOJUBOGA_KEYS` if set,
+otherwise `keys.toml` in `\$XDG_CONFIG_HOME/dojuboga` (default `~/.config/dojuboga`).
+"""
+keys_file() = get(ENV, "DOJUBOGA_KEYS",
+                  joinpath(get(ENV, "XDG_CONFIG_HOME", joinpath(homedir(), ".config")),
+                           "dojuboga", "keys.toml"))
+
+"""
+    load_keys(path = keys_file()) -> Dict
+
+Read key overrides from a TOML file (`action = "key"` or `action = ["key", …]`);
+an empty `Dict` if the file does not exist.
+"""
+load_keys(path::AbstractString = keys_file()) =
+    isfile(path) ? TOML.parsefile(path) : Dict{String,Any}()
 
 # Board layout on the character grid: cell (r,c) occupies text row 2r and
 # columns 4c-2 … 4c; column 4c+1 and row 2r+1 are "gaps". Gaps inside a region
@@ -44,11 +160,12 @@ mutable struct View
     colors::Vector{Int}      # per region: background colour (256-colour index)
     level::Symbol            # level for the next new game
     color::Bool
+    keys::Keymap
 end
 
-function View(g::Game; color::Bool = true)
+function View(g::Game; color::Bool = true, keys::Keymap = keymap())
     idx = region_colors(g, length(PALETTE))
-    View(g, cell_coords(g, 1), [k == 0 ? BLANK_BG : PALETTE[k] for k in idx], level(g), color)
+    View(g, cell_coords(g, 1), [k == 0 ? BLANK_BG : PALETTE[k] for k in idx], level(g), color, keys)
 end
 
 "Board cell under the cursor (0 on a hole)."
@@ -151,9 +268,44 @@ function legend_lines(v::View)
     end
 end
 
-const HELP = [
-    "move: arrows/hjkl   pick domino: Tab/n  Shift-Tab/p   rotate: r (R back)   place / pick up: Enter/Space",
-    "remove: x   drop: Esc   hint: ?   clear: c   solution: S   new game: N, or 1-4 = easy…expert   quit: q"]
+# Help line items: (label, actions, joined). `joined` actions show as one run per
+# alternative ("↑↓←→/kjhl"); otherwise each action's keys are listed in turn.
+const HELP_ITEMS = [
+    ("move", [:up, :down, :left, :right], true),
+    ("pick domino", [:next, :prev], false),
+    ("rotate", [:turn], false), ("rotate back", [:turn_back], false),
+    ("place / pick up", [:act], false), ("remove", [:remove], false),
+    ("drop", [:drop], false), ("hint", [:hint], false), ("clear", [:clear], false),
+    ("solution", [:reveal], false), ("new game", [:new], false),
+    ("easy…expert", [:easy, :medium, :hard, :expert], true), ("quit", [:quit], false)]
+
+"Display text for the keys of `actions` (\"–\" if unbound)."
+function keys_text(km::Keymap, actions, joined::Bool)
+    ks = [km.bindings[a] for a in actions]
+    if joined
+        n = maximum(length, ks)
+        alts = [join(i <= length(k) ? keyname(k[i]) : "" for k in ks) for i in 1:n]
+        s = join(filter(!isempty, alts), "/")
+    else
+        s = join(filter(!isempty, [join(keyname.(k), "/") for k in ks]), " ")
+    end
+    isempty(s) ? "–" : s
+end
+
+"Help items wrapped to `width`."
+function help_lines(km::Keymap, width::Int)
+    items = [label * ": " * keys_text(km, acts, j) for (label, acts, j) in HELP_ITEMS]
+    lines = String[]; cur = ""
+    for it in items
+        if !isempty(cur) && length(cur) + 3 + length(it) > width - 2
+            push!(lines, cur); cur = it
+        else
+            cur = isempty(cur) ? it : cur * "   " * it
+        end
+    end
+    isempty(cur) || push!(lines, cur)
+    lines
+end
 
 "The whole screen as a string (each line ends with clear-to-end-of-line)."
 function render(v::View; width::Int = 100)
@@ -193,21 +345,25 @@ function render(v::View; width::Int = 100)
     if held(g) != 0
         dom = dominoes(g)[held(g)]
         push!(out, " holding [$(dom.a)|$(dom.b)]  $(dom.a) $(ARROWS[orientation(g)+1]) $(dom.b)" *
-                   "   (the [bracketed] half goes on the cursor; r rotates)")
+                   "   (the [bracketed] half goes on the cursor; " *
+                   keys_text(v.keys, [:turn], false) * " rotates)")
     else
         push!(out, "")
     end
     push!(out, is_solved(g) && v.color ? " \e[1;38;5;$(OK_FG)m$(message(g))\e[0m" : " " * message(g))
     push!(out, "")
-    append!(out, " \e[2m" .* HELP .* "\e[0m")
+    append!(out, " \e[2m" .* help_lines(v.keys, width) .* "\e[0m")
     join(out .* "\e[K", "\r\n")
 end
 
 # --- input ---------------------------------------------------------------------------
 
-"Read one key: a `Char`, or a Symbol for special keys."
+"""
+Read one key: a `Char`, or a Symbol for special keys. Ctrl-C, Ctrl-D and end
+of input give `:interrupt`, which always quits.
+"""
 function readkey(io::IO)
-    eof(io) && return :quit
+    eof(io) && return :interrupt
     c = read(io, Char)
     if c == '\e'
         sleep(0.03)                                   # let the rest of a sequence arrive
@@ -233,7 +389,7 @@ function readkey(io::IO)
     c in ('\r', '\n') && return :enter
     c == '\t' && return :tab
     c in ('\x7f', '\b') && return :backspace
-    c in ('\x03', '\x04') && return :quit             # Ctrl-C, Ctrl-D
+    c in ('\x03', '\x04') && return :interrupt        # Ctrl-C, Ctrl-D
     c
 end
 
@@ -245,44 +401,51 @@ end
 
 "Apply one key. Returns `:quit`, `:new` (start a new game at `v.level`) or `:ok`."
 function handle!(v::View, k)
+    k == :interrupt && return :quit
+    a = get(v.keys.lookup, k, nothing)
+    a === nothing && return :ok
     g = v.game; cc = curcell(v)
-    k in (:quit, 'q') && return :quit
-    if k in (:up, 'k');                  move!(v, -1, 0)
-    elseif k in (:down, 'j');            move!(v, 1, 0)
-    elseif k in (:left, 'h');            move!(v, 0, -1)
-    elseif k in (:right, 'l');           move!(v, 0, 1)
-    elseif k in (:tab, 'n');             hold_next!(g, 1)
-    elseif k in (:backtab, 'p');         hold_next!(g, -1)
-    elseif k == 'r';                     turn!(g, 1)
-    elseif k == 'R';                     turn!(g, -1)
-    elseif k in (:enter, ' ');           cc != 0 && act!(g, cc)
-    elseif k in ('x', :backspace, :delete); cc != 0 && remove!(g, cc)
-    elseif k == :esc;                    release!(g)
-    elseif k == '?';                     hint!(g)
-    elseif k == 'c';                     clear!(g)
-    elseif k == 'S';                     reveal!(g)
-    elseif k == 'N';                     return :new
-    elseif k isa Char && '1' <= k <= '4'
-        v.level = LEVELS[k - '0']; return :new
+    if a == :quit;          return :quit
+    elseif a == :up;        move!(v, -1, 0)
+    elseif a == :down;      move!(v, 1, 0)
+    elseif a == :left;      move!(v, 0, -1)
+    elseif a == :right;     move!(v, 0, 1)
+    elseif a == :next;      hold_next!(g, 1)
+    elseif a == :prev;      hold_next!(g, -1)
+    elseif a == :turn;      turn!(g, 1)
+    elseif a == :turn_back; turn!(g, -1)
+    elseif a == :act;       cc != 0 && act!(g, cc)
+    elseif a == :remove;    cc != 0 && remove!(g, cc)
+    elseif a == :drop;      release!(g)
+    elseif a == :hint;      hint!(g)
+    elseif a == :clear;     clear!(g)
+    elseif a == :reveal;    reveal!(g)
+    elseif a == :new;       return :new
+    elseif a in LEVELS;     v.level = a; return :new
     end
     :ok
 end
 
 """
-    play_terminal(level=:medium; seed=nothing, color=true)
+    play_terminal(level=:medium; seed=nothing, color=true, keys=load_keys())
 
 Play full-screen in the terminal. Colour needs a 256-colour terminal; pass
 `color=false` (or set `NO_COLOR`) for plain text with lettered regions.
+
+`keys` overrides key bindings (see [`keymap`](@ref)); by default they are read
+from `~/.config/dojuboga/keys.toml` if it exists, e.g. `quit = "Q"`.
 """
 function play_terminal(lvl::Symbol = :medium; seed = nothing,
                        color::Bool = !haskey(ENV, "NO_COLOR"),
+                       keys = load_keys(),
                        input::IO = stdin, output::IO = stdout)
+    km = keys isa Keymap ? keys : keymap(keys)       # bad bindings fail before the screen changes
     term = REPL.Terminals.TTYTerminal(get(ENV, "TERM", "xterm"), input, output, stderr)
     tty = input isa Base.TTY
     tty && REPL.Terminals.raw!(term, true)
     print(output, "\e[?1049h\e[?25l\e[H\e[2J Generating $lvl puzzle…")
     try
-        v = View(new_game(lvl; seed = seed); color = color)
+        v = View(new_game(lvl; seed = seed); color = color, keys = km)
         while true
             width = output isa Base.TTY ? displaysize(output)[2] : 100
             print(output, "\e[H", render(v; width = width), "\e[J")
@@ -290,7 +453,7 @@ function play_terminal(lvl::Symbol = :medium; seed = nothing,
             res == :quit && break
             if res == :new
                 print(output, "\e[H\e[2J Generating $(v.level) puzzle…")
-                v = View(new_game(v.level); color = color)
+                v = View(new_game(v.level); color = color, keys = km)
             end
         end
     finally

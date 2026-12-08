@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.1
+
+- Terminal game: key bindings can be changed in `~/.config/dojuboga/keys.toml`
+  (or with `play_terminal(...; keys = ...)`); the on-screen help follows the
+  bindings. Ctrl-C and Ctrl-D always quit.
+
 ## 0.1.0 — first release
 
 - Puzzle generator: random board shapes grown with a guaranteed tiling, distinct

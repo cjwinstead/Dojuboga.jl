@@ -51,6 +51,8 @@ NO_COLOR=1 julia --project=. play.jl     # plain text: regions shown as letters
 The first start takes a few seconds while Julia compiles the package. Set
 `NO_COLOR=1` (or pass `color = false`) for terminals without 256 colours.
 
+Default keys (they can be changed, see below):
+
 | Key | Action |
 |---|---|
 | arrows or `h j k l` | move the cursor (it can cross holes, so every cell is reachable) |
@@ -62,6 +64,29 @@ The first start takes a few seconds while Julia compiles the package. Set
 | `?` / `c` / `S` | hint / clear the board / show the solution |
 | `N`, or `1`–`4` | new game (same level, or easy … expert) |
 | `q` | quit |
+
+### Changing keys
+
+Put overrides in `~/.config/dojuboga/keys.toml` (or `$XDG_CONFIG_HOME/dojuboga/keys.toml`,
+or any file named by `DOJUBOGA_KEYS`). Each line replaces all keys of one action:
+
+```toml
+quit   = "Q"            # Shift-Q quits; plain q does nothing
+hint   = ["?", "H"]     # several keys
+reveal = []             # no key at all
+up     = ["up", "w"]    # named keys: up down left right tab shift-tab enter esc backspace delete space
+```
+
+Actions: `up down left right next prev turn turn_back act remove drop hint clear
+reveal new easy medium hard expert quit`. The help line at the bottom of the
+screen always shows the current keys. A key bound to two actions, or an unknown
+action or key name, is reported when the game starts. Ctrl-C and Ctrl-D always quit.
+
+From the REPL, pass bindings directly (this replaces the file):
+
+```julia
+play_terminal(:hard; keys = Dict(:quit => 'Q'))
+```
 
 Each rule is shown in its region's bottom-right cell and in the legend on the
 right, which marks a full region ✓ or ✗. The held domino appears as a ghost at

@@ -140,7 +140,8 @@ const P = Dojuboga
         kb(str) = T.readkey(IOBuffer(str))
         @test kb("\e[A") == :up && kb("\e[D") == :left && kb("\e[Z") == :backtab
         @test kb("\e[3~") == :delete && kb("\e") == :esc && kb("\r") == :enter
-        @test kb("\t") == :tab && kb("\x7f") == :backspace && kb("r") == 'r' && kb("") == :quit
+        @test kb("\t") == :tab && kb("\x7f") == :backspace && kb("r") == 'r'
+        @test kb("") == :interrupt && kb("\x03") == :interrupt && kb("\x04") == :interrupt
         for (lvl, sd) in ((:easy, 1), (:hard, 2), (:expert, 3), (:expert, 8))
             for color in (true, false)
                 v = T.View(new_game(lvl; seed = sd); color = color)
@@ -159,6 +160,68 @@ const P = Dojuboga
                 end
                 @test is_solved(g) && occursin("Solved", T.render(v))
                 @test T.handle!(v, 'q') == :quit && T.handle!(v, '3') == :new && v.level == :hard
+            end
+        end
+    end
+
+    @testset "terminal key bindings" begin
+        T = Dojuboga.Terminal
+        # defaults: every action bound, help shows the classic keys
+        km = T.keymap()
+        @test Set(keys(km.bindings)) == Set(keys(T.DEFAULT_KEYS))
+        @test km.lookup['q'] == :quit && km.lookup[:tab] == :next && km.lookup[' '] == :act
+        help = join(T.help_lines(km, 100), "\n")
+        @test occursin("move: ↑↓←→/kjhl", help) && occursin("quit: q", help)
+        @test occursin("easy…expert: 1234", help) && occursin("place / pick up: Enter/Space", help)
+        @test all(l -> length(l) <= 98, T.help_lines(km, 100))
+        @test length(T.help_lines(km, 60)) > length(T.help_lines(km, 200))
+
+        # one override changes binding, dispatch and help together
+        km = T.keymap(:quit => 'Q')
+        v = T.View(new_game(:easy; seed = 1); keys = km)
+        @test T.handle!(v, 'q') == :ok && T.handle!(v, 'Q') == :quit
+        @test T.handle!(v, :interrupt) == :quit                 # Ctrl-C always quits
+        @test occursin("quit: Q", T.render(v)) && !occursin("quit: q", T.render(v))
+
+        # strings (as from TOML), names, lists, unbinding
+        km = T.keymap(Dict("hint" => ["?", "H"], "drop" => "escape", "act" => "space",
+                           "turn" => "t", "reveal" => String[]))
+        @test km.bindings[:hint] == ['?', 'H'] && km.bindings[:drop] == [:esc]
+        @test km.bindings[:act] == [' '] && km.bindings[:reveal] == []
+        @test !haskey(km.lookup, 'S') && !haskey(km.lookup, :enter)
+        @test occursin("solution: –", join(T.help_lines(km, 200)))
+        v = T.View(new_game(:easy; seed = 1); keys = km)
+        o = orientation(v.game); hold_next!(v.game, 1)
+        T.handle!(v, 'r'); @test orientation(v.game) == o      # 'r' no longer rotates
+        T.handle!(v, 't'); @test orientation(v.game) != o
+        @test occursin("t rotates", T.render(v))
+        @test T.keymap("up" => "w").lookup['w'] == :up
+        @test T.parsekey("\r") == :enter && T.parsekey("Shift-Tab") == :backtab
+
+        # errors
+        @test_throws ArgumentError T.keymap(:fly => 'f')
+        @test_throws ArgumentError T.keymap(:hint => "hyperspace")
+        @test_throws ArgumentError T.keymap(:hint => 'n')         # clashes with :next
+        @test_throws ArgumentError T.keymap(:quit => '\x03')
+        err = try T.keymap(:hint => 'n'); "" catch e; sprint(showerror, e) end
+        @test occursin("hint", err) && occursin("next", err)
+
+        # keys.toml
+        mktempdir() do dir
+            f = joinpath(dir, "keys.toml")
+            @test T.load_keys(f) == Dict()
+            write(f, "quit = \"Q\"\nhint = [\"?\", \"H\"]\n")
+            km = T.keymap(T.load_keys(f))
+            @test km.lookup['Q'] == :quit && km.lookup['H'] == :hint && !haskey(km.lookup, 'q')
+            withenv("DOJUBOGA_KEYS" => f) do
+                @test T.keys_file() == f && T.load_keys()["quit"] == "Q"
+            end
+            withenv("DOJUBOGA_KEYS" => nothing, "XDG_CONFIG_HOME" => dir) do
+                @test T.keys_file() == joinpath(dir, "dojuboga", "keys.toml")
+            end
+            write(f, "quit = \"n\"\n")                            # clash -> main reports, exits 1
+            withenv("DOJUBOGA_KEYS" => f) do
+                @test redirect_stderr(devnull) do; Dojuboga.main(["easy"]) end == 1
             end
         end
     end

@@ -62,7 +62,14 @@ function main(args::Vector{String} = ARGS)
     if length(args) >= 2 && sd === nothing
         println(stderr, "seed must be a non-negative integer\n", usage); return 1
     end
-    play_terminal(lvl; seed = sd)
+    km = try
+        Terminal.keymap(Terminal.load_keys())
+    catch e
+        println(stderr, "error in key bindings file ", Terminal.keys_file(), ":\n  ",
+                sprint(showerror, e))
+        return 1
+    end
+    play_terminal(lvl; seed = sd, keys = km)
     0
 end
 
